@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -73,6 +74,102 @@ def test_plan_steps_for_objective_uses_skill_preferred_initial_action() -> None:
     assert [step.action_type for step in steps] == ["list_files"]
 
 
+def test_plan_steps_for_objective_uses_skill_declared_external_tool() -> None:
+    steps = plan_steps_for_objective(
+        "Retrieve payment retry memory for the current objective",
+        skill_context=[
+            {
+                "name": "memory-helper",
+                "description": "Retrieve scoped memory and repo maps from external tools.",
+                "path": "skills/memory-helper/SKILL.md",
+                "external_tools": ["mnemos.retrieve"],
+            }
+        ],
+        external_tool_context=[
+            {
+                "name": "mnemos.retrieve",
+                "description": "Retrieve scoped memory from Mnemos.",
+                "source": "mcp://mnemos",
+            }
+        ],
+    )
+
+    assert [step.action_type for step in steps] == ["external_tool"]
+    assert '"tool_name": "mnemos.retrieve"' in steps[0].instruction
+
+
+def test_plan_steps_for_objective_applies_skill_external_tool_arguments() -> None:
+    steps = plan_steps_for_objective(
+        "Retrieve payment retry memory for the current objective",
+        skill_context=[
+            {
+                "name": "memory-helper",
+                "description": "Retrieve scoped memory and repo maps from external tools.",
+                "path": "skills/memory-helper/SKILL.md",
+                "external_tools": ["mnemos.retrieve"],
+                "external_tool_arguments": {
+                    "mnemos.retrieve": {
+                        "query": "{objective}",
+                        "scope": "task",
+                    }
+                },
+            }
+        ],
+        external_tool_context=[
+            {
+                "name": "mnemos.retrieve",
+                "description": "Retrieve scoped memory from Mnemos.",
+                "source": "mcp://mnemos",
+            }
+        ],
+    )
+
+    payload = json.loads(steps[0].instruction)
+    assert payload["tool_name"] == "mnemos.retrieve"
+    assert payload["arguments"]["query"] == "Retrieve payment retry memory for the current objective"
+    assert payload["arguments"]["scope"] == "task"
+
+
+def test_plan_steps_for_objective_defaults_to_cartograph_for_coding_tasks() -> None:
+    steps = plan_steps_for_objective(
+        "Implement a fix in the repo for payment retry handling",
+        external_tool_context=[
+            {
+                "name": "cartographer.map_repo",
+                "description": "Build a scoped repository map.",
+                "source": "mcp://cartographer",
+                "tags": ["repo", "context"],
+            }
+        ],
+    )
+
+    payload = json.loads(steps[0].instruction)
+    assert [step.action_type for step in steps] == ["external_tool"]
+    assert payload["tool_name"] == "cartographer.map_repo"
+    assert payload["arguments"]["objective"] == "Implement a fix in the repo for payment retry handling"
+    assert payload["arguments"]["scope"] == "repo"
+
+
+def test_plan_steps_for_objective_defaults_to_mnemos_for_resume_tasks() -> None:
+    steps = plan_steps_for_objective(
+        "Resume prior work on payment retry handling",
+        external_tool_context=[
+            {
+                "name": "mnemos.retrieve",
+                "description": "Retrieve scoped memory from Mnemos.",
+                "source": "mcp://mnemos",
+                "tags": ["memory", "retrieval"],
+            }
+        ],
+    )
+
+    payload = json.loads(steps[0].instruction)
+    assert [step.action_type for step in steps] == ["external_tool"]
+    assert payload["tool_name"] == "mnemos.retrieve"
+    assert payload["arguments"]["query"] == "Resume prior work on payment retry handling"
+    assert payload["arguments"]["scope"] == "task"
+
+
 def test_plan_follow_up_steps_uses_skill_preferred_follow_up_action() -> None:
     steps = plan_follow_up_steps(
         objective="Review payments API findings and package the result",
@@ -94,6 +191,231 @@ def test_plan_follow_up_steps_uses_skill_preferred_follow_up_action() -> None:
 
     assert [step.action_type for step in steps] == ["generate_report"]
     assert '"path": "reports/' in steps[0].instruction
+
+
+def test_plan_follow_up_steps_external_tool_advances_to_extract() -> None:
+    steps = plan_follow_up_steps(
+        objective="Retrieve payment retry memory for the current objective",
+        completed_step=_step(1, "external_tool"),
+        result=StepExecutionResult(
+            output_text="Retrieved scoped memory entries.",
+            citations=[CitationRecord(url="mcp://mnemos", title="mnemos.retrieve", snippet="ok")],
+        ),
+        existing_steps=[_step(0, "external_tool"), _step(1, "external_tool")],
+    )
+
+    assert [step.action_type for step in steps] == ["extract"]
+    assert "external tool result" in steps[0].instruction.lower()
+
+
+def test_plan_follow_up_steps_cartograph_result_advances_to_list_files() -> None:
+    steps = plan_follow_up_steps(
+        objective="Implement a fix in the repo for payment retry handling",
+        completed_step=_step(
+            1,
+            "external_tool",
+            metadata={
+                "external_tool": {
+                    "name": "cartographer.map_repo",
+                    "tags": ["repo", "context"],
+                    "source": "mcp://cartographer",
+                }
+            },
+        ),
+        result=StepExecutionResult(
+            output_text="Repository map generated.",
+            citations=[CitationRecord(url="mcp://cartographer", title="cartographer.map_repo", snippet="ok")],
+        ),
+        existing_steps=[_step(0, "external_tool"), _step(1, "external_tool")],
+    )
+
+    assert [step.action_type for step in steps] == ["list_files"]
+
+
+def test_plan_follow_up_steps_mnemos_result_advances_to_list_files_for_coding_resume() -> None:
+    steps = plan_follow_up_steps(
+        objective="Resume prior work on payment retry handling in the repo",
+        completed_step=_step(
+            1,
+            "external_tool",
+            metadata={
+                "external_tool": {
+                    "name": "mnemos.retrieve",
+                    "tags": ["memory", "retrieval"],
+                    "source": "mcp://mnemos",
+                }
+            },
+        ),
+        result=StepExecutionResult(
+            output_text="Retrieved prior work items.",
+            citations=[CitationRecord(url="mcp://mnemos", title="mnemos.retrieve", snippet="ok")],
+        ),
+        existing_steps=[_step(0, "external_tool"), _step(1, "external_tool")],
+    )
+
+    assert [step.action_type for step in steps] == ["list_files"]
+
+
+def test_plan_follow_up_steps_repo_tool_reads_targeted_file_when_tool_result_has_path() -> None:
+    steps = plan_follow_up_steps(
+        objective="Implement retry backoff in the repo",
+        completed_step=_step(
+            1,
+            "external_tool",
+            metadata={
+                "external_tool": {
+                    "name": "cartographer.map_repo",
+                    "tags": ["repo", "context"],
+                    "source": "mcp://cartographer",
+                }
+            },
+        ),
+        result=StepExecutionResult(
+            output_text="Focus src/retry.py for the next change.",
+            metadata={
+                "tool_result": {
+                    "focus": {
+                        "file_path": "src/retry.py",
+                    }
+                }
+            },
+        ),
+        existing_steps=[_step(0, "external_tool"), _step(1, "external_tool")],
+    )
+
+    assert [step.action_type for step in steps] == ["read_file"]
+    assert '"path": "src/retry.py"' in steps[0].instruction
+
+
+def test_plan_follow_up_steps_memory_tool_reads_targeted_file_when_memory_mentions_path() -> None:
+    steps = plan_follow_up_steps(
+        objective="Resume prior work on payment retry handling in the repo",
+        completed_step=_step(
+            1,
+            "external_tool",
+            metadata={
+                "external_tool": {
+                    "name": "mnemos.retrieve",
+                    "tags": ["memory", "retrieval"],
+                    "source": "mcp://mnemos",
+                }
+            },
+        ),
+        result=StepExecutionResult(
+            output_text="Recovered context for src/retry.py and related tests.",
+            citations=[CitationRecord(url="mcp://mnemos", title="mnemos.retrieve", snippet="ok")],
+            metadata={
+                "tool_result": {
+                    "recalled_items": [
+                        {"file_path": "src/retry.py"},
+                    ]
+                }
+            },
+        ),
+        existing_steps=[_step(0, "external_tool"), _step(1, "external_tool")],
+    )
+
+    assert [step.action_type for step in steps] == ["read_file"]
+    assert '"path": "src/retry.py"' in steps[0].instruction
+
+
+def test_plan_follow_up_steps_external_tool_uses_skill_declared_follow_up_preference() -> None:
+    steps = plan_follow_up_steps(
+        objective="Implement retry backoff in the repo",
+        completed_step=_step(
+            1,
+            "external_tool",
+            metadata={
+                "external_tool": {
+                    "name": "cartographer.map_repo",
+                    "tags": ["repo", "context"],
+                    "source": "mcp://cartographer",
+                }
+            },
+        ),
+        result=StepExecutionResult(
+            output_text="Map includes src/retry.py and a focused test command.",
+            metadata={
+                "tool_result": {
+                    "focus": {"file_path": "src/retry.py"},
+                    "verify_command": ["python", "-m", "pytest", "-q", "tests/test_retry.py"],
+                }
+            },
+        ),
+        existing_steps=[_step(0, "external_tool"), _step(1, "external_tool")],
+        skill_context=[
+            {
+                "name": "repo-helper",
+                "external_tool_follow_up_actions": {
+                    "cartographer.map_repo": ["execute_code", "read_file"]
+                },
+            }
+        ],
+    )
+
+    assert [step.action_type for step in steps] == ["execute_code"]
+    assert '"command": ["python", "-m", "pytest", "-q", "tests/test_retry.py"]' in steps[0].instruction
+
+
+def test_plan_follow_up_steps_external_tool_starts_skill_declared_sequence() -> None:
+    steps = plan_follow_up_steps(
+        objective="Implement retry backoff in the repo",
+        completed_step=_step(
+            1,
+            "external_tool",
+            metadata={
+                "external_tool": {
+                    "name": "cartographer.map_repo",
+                    "tags": ["repo", "context"],
+                    "source": "mcp://cartographer",
+                }
+            },
+        ),
+        result=StepExecutionResult(
+            output_text="Map includes src/retry.py and a focused test command.",
+            metadata={
+                "tool_result": {
+                    "focus": {"file_path": "src/retry.py"},
+                    "verify_command": ["python", "-m", "pytest", "-q", "tests/test_retry.py"],
+                }
+            },
+        ),
+        existing_steps=[_step(0, "external_tool"), _step(1, "external_tool")],
+        skill_context=[
+            {
+                "name": "repo-helper",
+                "external_tool_follow_up_sequences": {
+                    "cartographer.map_repo": ["read_file", "execute_code"]
+                },
+            }
+        ],
+    )
+
+    assert [step.action_type for step in steps] == ["read_file"]
+    assert steps[0].metadata["tool_follow_up_sequence_remaining"] == ["execute_code"]
+
+
+def test_plan_follow_up_steps_continues_skill_declared_sequence_after_read_file() -> None:
+    steps = plan_follow_up_steps(
+        objective="Implement retry backoff in the repo",
+        completed_step=_step(
+            2,
+            "read_file",
+            metadata={"tool_follow_up_sequence_remaining": ["execute_code"]},
+        ),
+        result=StepExecutionResult(
+            output_text="def retry_backoff():\n    return 2",
+            metadata={
+                "tool_result": {
+                    "verify_command": ["python", "-m", "pytest", "-q", "tests/test_retry.py"],
+                }
+            },
+        ),
+        existing_steps=[_step(0, "external_tool"), _step(1, "read_file"), _step(2, "read_file")],
+    )
+
+    assert [step.action_type for step in steps] == ["execute_code"]
+    assert '"command": ["python", "-m", "pytest", "-q", "tests/test_retry.py"]' in steps[0].instruction
 
 
 def test_plan_follow_up_steps_uses_kernel_strategy_for_ambiguous_workflow_context() -> None:

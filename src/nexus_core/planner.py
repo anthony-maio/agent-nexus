@@ -105,6 +105,15 @@ _IMAGE_HINTS: tuple[str, ...] = (
     "cover art",
     "visual",
 )
+_MEMORY_HINTS: tuple[str, ...] = (
+    "resume",
+    "prior work",
+    "previous work",
+    "history",
+    "remember",
+    "memory",
+    "context from before",
+)
 _ALLOWED_FOLLOW_UP_ACTIONS: frozenset[str] = frozenset(
     {
         "search_web",
@@ -203,6 +212,7 @@ def annotate_planner_fallback(
 def plan_steps_for_objective(
     objective: str,
     skill_context: list[dict[str, Any]] | None = None,
+    external_tool_context: list[dict[str, Any]] | None = None,
 ) -> list[StepDefinition]:
     """Return bootstrap steps for an autonomous tool loop."""
     cleaned = " ".join(objective.split())
@@ -213,6 +223,41 @@ def plan_steps_for_objective(
                 StepDefinition(
                     action_type="read_file",
                     instruction=_workspace_instruction(workspace_path),
+                )
+            ]
+        preferred_external_tool, preferred_external_tool_arguments = _preferred_external_tool_from_skills(
+            skill_context,
+            external_tool_context,
+            objective=cleaned,
+        )
+        if preferred_external_tool:
+            return [
+                StepDefinition(
+                    action_type="external_tool",
+                    instruction=json.dumps(
+                        {
+                            "tool_name": preferred_external_tool,
+                            "arguments": (
+                                preferred_external_tool_arguments or {"objective": cleaned}
+                            ),
+                        }
+                    ),
+                )
+            ]
+        default_external_tool, default_external_tool_arguments = _default_external_tool_for_objective(
+            cleaned,
+            external_tool_context,
+        )
+        if default_external_tool:
+            return [
+                StepDefinition(
+                    action_type="external_tool",
+                    instruction=json.dumps(
+                        {
+                            "tool_name": default_external_tool,
+                            "arguments": default_external_tool_arguments,
+                        }
+                    ),
                 )
             ]
         if _looks_like_code_task(cleaned):
@@ -299,6 +344,105 @@ def plan_follow_up_steps(
                 instruction=_workspace_instruction(next_path),
             )
         ]
+
+    if action == "external_tool":
+        external_tool = _step_external_tool(completed_step)
+        follow_up_sequence = _follow_up_sequence_for_external_tool(
+            skill_context,
+            tool_name=str(external_tool.get("name", "")).strip(),
+        )
+        preferred_tool_follow_up = _preferred_follow_up_action_for_external_tool(
+            skill_context,
+            tool_name=str(external_tool.get("name", "")).strip(),
+            allowed={"read_file", "list_files", "execute_code", "search_web", "extract"},
+        )
+        if follow_up_sequence:
+            sequenced = _step_for_follow_up_sequence_action(
+                action_type=follow_up_sequence[0],
+                remaining_actions=follow_up_sequence[1:],
+                objective=objective,
+                result=result,
+                existing_steps=existing_steps,
+                step_index=step_index,
+            )
+            if sequenced:
+                return [sequenced]
+        if (
+            (_looks_like_code_task(objective) or _looks_like_repo_resume_objective(objective))
+            and _is_repo_or_memory_tool(external_tool)
+        ):
+            command = _external_tool_command(result)
+            if (
+                command
+                and preferred_tool_follow_up == "execute_code"
+                and not _has_action_after(existing_steps, step_index, "execute_code")
+            ):
+                return [
+                    StepDefinition(
+                        action_type="execute_code",
+                        instruction=json.dumps({"command": command}),
+                    )
+                ]
+            target_path = _external_tool_workspace_path(objective, result)
+            if (
+                target_path
+                and preferred_tool_follow_up != "list_files"
+                and not _has_action_after(existing_steps, step_index, "read_file")
+            ):
+                return [
+                    StepDefinition(
+                        action_type="read_file",
+                        instruction=_workspace_instruction(target_path),
+                    )
+                ]
+            if _has_action_after(existing_steps, step_index, "list_files"):
+                return []
+            return [
+                StepDefinition(
+                    action_type="list_files",
+                    instruction=_workspace_listing_instruction(),
+                )
+            ]
+        if _is_memory_tool(external_tool):
+            target_path = _external_tool_workspace_path(objective, result)
+            if target_path and not _has_action_after(existing_steps, step_index, "read_file"):
+                return [
+                    StepDefinition(
+                        action_type="read_file",
+                        instruction=_workspace_instruction(target_path),
+                    )
+                ]
+            if _has_action_after(existing_steps, step_index, "search_web"):
+                return []
+            return [
+                StepDefinition(
+                    action_type="search_web",
+                    instruction=f"Search the web for the best grounded sources for: {objective}",
+                )
+            ]
+        if _has_action_after(existing_steps, step_index, "extract"):
+            return []
+        return [
+            StepDefinition(
+                action_type="extract",
+                instruction=f"Summarize the external tool result and grounded evidence for: {objective}",
+            )
+        ]
+
+    sequenced_follow_up = continue_tool_follow_up_sequence(
+        completed_step=completed_step,
+        objective=objective,
+        result=result,
+        existing_steps=existing_steps,
+        step_index=step_index,
+    )
+    if sequenced_follow_up is not None:
+        return [sequenced_follow_up]
+    raw_remaining = _step_metadata(completed_step).get("tool_follow_up_sequence_remaining")
+    if isinstance(raw_remaining, list):
+        remaining = [str(item).strip().lower() for item in raw_remaining if str(item).strip()]
+        if not remaining:
+            return []
 
     if action == "read_file":
         if _looks_like_code_task(objective):
@@ -736,7 +880,11 @@ class RuleAdaptivePlanner:
         _ = mode
         if completed_step is None or result is None:
             return annotate_planner_steps(
-                plan_steps_for_objective(objective, skill_context=skill_context),
+                plan_steps_for_objective(
+                    objective,
+                    skill_context=skill_context,
+                    external_tool_context=external_tool_context,
+                ),
                 planner_source="rule",
                 planner_phase="initial",
             )
@@ -961,6 +1109,18 @@ def _wants_image_artifact(objective: str) -> bool:
     return any(hint in lowered for hint in _IMAGE_HINTS)
 
 
+def _looks_like_memory_resume_objective(objective: str) -> bool:
+    lowered = objective.lower()
+    return any(hint in lowered for hint in _MEMORY_HINTS)
+
+
+def _looks_like_repo_resume_objective(objective: str) -> bool:
+    lowered = objective.lower()
+    return _looks_like_memory_resume_objective(objective) and any(
+        hint in lowered for hint in _CODE_TARGET_HINTS
+    )
+
+
 def _extract_url(objective: str) -> str:
     match = _URL_RE.search(objective)
     return match.group(0) if match else ""
@@ -1016,6 +1176,104 @@ def _preferred_initial_action_from_skills(
     return ""
 
 
+def _preferred_external_tool_from_skills(
+    skill_context: list[dict[str, Any]] | None,
+    external_tool_context: list[dict[str, Any]] | None,
+    *,
+    objective: str,
+) -> tuple[str, dict[str, Any]]:
+    if not isinstance(skill_context, list) or not isinstance(external_tool_context, list):
+        return "", {}
+    available_tools = {
+        str(tool.get("name", "")).strip().lower()
+        for tool in external_tool_context
+        if isinstance(tool, dict) and str(tool.get("name", "")).strip()
+    }
+    if not available_tools:
+        return "", {}
+    for skill in skill_context:
+        if not isinstance(skill, dict):
+            continue
+        raw_tools = skill.get("external_tools")
+        if not isinstance(raw_tools, list):
+            continue
+        raw_tool_arguments = skill.get("external_tool_arguments")
+        tool_arguments = (
+            raw_tool_arguments if isinstance(raw_tool_arguments, dict) else {}
+        )
+        for raw_tool in raw_tools:
+            tool_name = str(raw_tool).strip()
+            normalized = tool_name.lower()
+            if normalized and normalized in available_tools:
+                return tool_name, _render_external_tool_arguments(
+                    tool_arguments.get(tool_name)
+                    or tool_arguments.get(normalized),
+                    objective=objective,
+                )
+    return "", {}
+
+
+def _default_external_tool_for_objective(
+    objective: str,
+    external_tool_context: list[dict[str, Any]] | None,
+) -> tuple[str, dict[str, Any]]:
+    if not isinstance(external_tool_context, list):
+        return "", {}
+    if _looks_like_memory_resume_objective(objective):
+        memory_tool = _find_external_tool(external_tool_context, predicate=_is_memory_tool)
+        if memory_tool:
+            return memory_tool, {"query": objective, "scope": "task"}
+    if _looks_like_code_task(objective):
+        repo_tool = _find_external_tool(external_tool_context, predicate=_is_repo_tool)
+        if repo_tool:
+            return repo_tool, {"objective": objective, "scope": "repo"}
+    return "", {}
+
+
+def _render_external_tool_arguments(
+    raw_arguments: Any,
+    *,
+    objective: str,
+) -> dict[str, Any]:
+    if not isinstance(raw_arguments, dict):
+        return {}
+    return {
+        str(key): _render_external_tool_argument_value(value, objective=objective)
+        for key, value in raw_arguments.items()
+        if str(key).strip()
+    }
+
+
+def _render_external_tool_argument_value(value: Any, *, objective: str) -> Any:
+    if isinstance(value, str):
+        return value.replace("{objective}", objective)
+    if isinstance(value, dict):
+        return {
+            str(key): _render_external_tool_argument_value(child, objective=objective)
+            for key, child in value.items()
+            if str(key).strip()
+        }
+    if isinstance(value, list):
+        return [
+            _render_external_tool_argument_value(item, objective=objective)
+            for item in value
+        ]
+    return value
+
+
+def _find_external_tool(
+    external_tool_context: list[dict[str, Any]],
+    *,
+    predicate: Any,
+) -> str:
+    for tool in external_tool_context:
+        if not isinstance(tool, dict):
+            continue
+        if predicate(tool):
+            return str(tool.get("name", "")).strip()
+    return ""
+
+
 def _preferred_follow_up_action_from_skills(
     skill_context: list[dict[str, Any]] | None,
     *,
@@ -1038,6 +1296,185 @@ def _preferred_follow_up_action_from_skills(
                 continue
             return action
     return ""
+
+
+def _preferred_follow_up_action_for_external_tool(
+    skill_context: list[dict[str, Any]] | None,
+    *,
+    tool_name: str,
+    allowed: set[str] | frozenset[str] | None = None,
+) -> str:
+    if not tool_name or not isinstance(skill_context, list):
+        return ""
+    normalized_allowed = {item.strip().lower() for item in (allowed or set()) if item}
+    normalized_tool = tool_name.strip().lower()
+    for skill in skill_context:
+        if not isinstance(skill, dict):
+            continue
+        raw_mapping = skill.get("external_tool_follow_up_actions")
+        if not isinstance(raw_mapping, dict):
+            continue
+        raw_actions = raw_mapping.get(tool_name) or raw_mapping.get(normalized_tool)
+        if not isinstance(raw_actions, list):
+            continue
+        for raw_action in raw_actions:
+            action = str(raw_action).strip().lower()
+            if not action:
+                continue
+            if normalized_allowed and action not in normalized_allowed:
+                continue
+            return action
+    return ""
+
+
+def _follow_up_sequence_for_external_tool(
+    skill_context: list[dict[str, Any]] | None,
+    *,
+    tool_name: str,
+) -> tuple[str, ...]:
+    if not tool_name or not isinstance(skill_context, list):
+        return ()
+    normalized_tool = tool_name.strip().lower()
+    for skill in skill_context:
+        if not isinstance(skill, dict):
+            continue
+        raw_mapping = skill.get("external_tool_follow_up_sequences")
+        if not isinstance(raw_mapping, dict):
+            continue
+        raw_actions = raw_mapping.get(tool_name) or raw_mapping.get(normalized_tool)
+        if not isinstance(raw_actions, list):
+            continue
+        actions = tuple(
+            str(raw_action).strip().lower()
+            for raw_action in raw_actions
+            if str(raw_action).strip()
+        )
+        if actions:
+            return actions
+    return ()
+
+
+def _step_for_follow_up_sequence_action(
+    *,
+    action_type: str,
+    remaining_actions: tuple[str, ...] | list[str],
+    objective: str,
+    result: StepExecutionResult,
+    existing_steps: list[dict[str, Any]],
+    step_index: int,
+) -> StepDefinition | None:
+    action = action_type.strip().lower()
+    remaining = [str(item).strip().lower() for item in remaining_actions if str(item).strip()]
+    metadata = (
+        {"tool_follow_up_sequence_remaining": remaining}
+        if remaining
+        else {}
+    )
+    if action == "read_file":
+        target_path = _external_tool_workspace_path(objective, result)
+        if not target_path or _has_action_after(existing_steps, step_index, "read_file"):
+            return None
+        return StepDefinition(
+            action_type="read_file",
+            instruction=_workspace_instruction(target_path),
+            metadata=metadata,
+        )
+    if action == "execute_code":
+        command = _external_tool_command(result) or _preferred_code_execution_command(
+            result,
+            objective=objective,
+        )
+        if not command or _has_action_after(existing_steps, step_index, "execute_code"):
+            return None
+        return StepDefinition(
+            action_type="execute_code",
+            instruction=json.dumps({"command": command}),
+            metadata=metadata,
+        )
+    if action == "list_files":
+        if _has_action_after(existing_steps, step_index, "list_files"):
+            return None
+        return StepDefinition(
+            action_type="list_files",
+            instruction=_workspace_listing_instruction(),
+            metadata=metadata,
+        )
+    if action == "search_web":
+        if _has_action_after(existing_steps, step_index, "search_web"):
+            return None
+        return StepDefinition(
+            action_type="search_web",
+            instruction=f"Search the web for the best grounded sources for: {objective}",
+            metadata=metadata,
+        )
+    if action == "extract":
+        if _has_action_after(existing_steps, step_index, "extract"):
+            return None
+        return StepDefinition(
+            action_type="extract",
+            instruction=f"Summarize the relevant evidence for: {objective}",
+            metadata=metadata,
+        )
+    return None
+
+
+def _step_for_completed_sequence_action(
+    *,
+    completed_step: dict[str, Any],
+    objective: str,
+    result: StepExecutionResult,
+    existing_steps: list[dict[str, Any]],
+    step_index: int,
+) -> StepDefinition | None | bool:
+    metadata = _step_metadata(completed_step)
+    raw_remaining = metadata.get("tool_follow_up_sequence_remaining")
+    if not isinstance(raw_remaining, list):
+        return None
+    remaining_actions = [
+        str(item).strip().lower()
+        for item in raw_remaining
+        if str(item).strip()
+    ]
+    if not remaining_actions:
+        return False
+    return _step_for_follow_up_sequence_action(
+        action_type=remaining_actions[0],
+        remaining_actions=remaining_actions[1:],
+        objective=objective,
+        result=result,
+        existing_steps=existing_steps,
+        step_index=step_index,
+    ) or False
+
+
+def continue_tool_follow_up_sequence(
+    *,
+    completed_step: dict[str, Any],
+    objective: str,
+    result: StepExecutionResult,
+    existing_steps: list[dict[str, Any]],
+    step_index: int | None = None,
+) -> StepDefinition | None:
+    """Continue a capability-declared external-tool follow-up sequence when present."""
+
+    resolved_index = step_index
+    if resolved_index is None:
+        try:
+            resolved_index = max(
+                index
+                for index, step in enumerate(existing_steps)
+                if str(step.get("id", "")) == str(completed_step.get("id", ""))
+            )
+        except ValueError:
+            resolved_index = max(len(existing_steps) - 1, 0)
+    continuation = _step_for_completed_sequence_action(
+        completed_step=completed_step,
+        objective=objective,
+        result=result,
+        existing_steps=existing_steps,
+        step_index=resolved_index,
+    )
+    return continuation if isinstance(continuation, StepDefinition) else None
 
 
 def _preferred_follow_up_action_from_kernel(
@@ -1406,6 +1843,65 @@ def _diagnostic_workspace_path(result: StepExecutionResult) -> str:
     return candidates[0]
 
 
+def _external_tool_workspace_path(objective: str, result: StepExecutionResult) -> str:
+    objective_path = _workspace_path_from_objective(objective)
+    if objective_path:
+        return objective_path
+    preferred = _preferred_workspace_path(objective, result, metadata_key="file_path")
+    if preferred:
+        return preferred
+    candidates: list[str] = []
+    raw_tool_result = result.metadata.get("tool_result")
+    _collect_workspace_paths(raw_tool_result, candidates)
+    _collect_workspace_paths(result.output_text, candidates)
+    if not candidates:
+        return ""
+    if _looks_like_code_task(objective) or _looks_like_repo_resume_objective(objective):
+        return _preferred_code_workspace_path(candidates)
+    return candidates[0]
+
+
+def _external_tool_command(result: StepExecutionResult) -> list[str]:
+    raw_tool_result = result.metadata.get("tool_result")
+    return _extract_command_from_value(raw_tool_result)
+
+
+def _extract_command_from_value(value: Any) -> list[str]:
+    if isinstance(value, dict):
+        for key in ("command", "test_command", "verify_command"):
+            raw = value.get(key)
+            if isinstance(raw, list):
+                command = [str(item).strip() for item in raw if str(item).strip()]
+                if command:
+                    return command
+        for child in value.values():
+            command = _extract_command_from_value(child)
+            if command:
+                return command
+    if isinstance(value, list):
+        for item in value:
+            command = _extract_command_from_value(item)
+            if command:
+                return command
+    return []
+
+
+def _collect_workspace_paths(value: Any, candidates: list[str]) -> None:
+    if isinstance(value, str):
+        for match in _WORKSPACE_PATH_RE.finditer(value):
+            normalized = _normalize_workspace_path(match.group("path"))
+            if normalized and normalized not in candidates:
+                candidates.append(normalized)
+        return
+    if isinstance(value, dict):
+        for child in value.values():
+            _collect_workspace_paths(child, candidates)
+        return
+    if isinstance(value, list):
+        for item in value:
+            _collect_workspace_paths(item, candidates)
+
+
 def _looks_like_code_task(objective: str) -> bool:
     lowered = objective.lower()
     return any(hint in lowered for hint in _CODE_ACTION_HINTS) and any(
@@ -1416,6 +1912,37 @@ def _looks_like_code_task(objective: str) -> bool:
 def _step_metadata(step: dict[str, Any]) -> dict[str, Any]:
     raw = step.get("metadata")
     return raw if isinstance(raw, dict) else {}
+
+
+def _step_external_tool(step: dict[str, Any]) -> dict[str, Any]:
+    raw = _step_metadata(step).get("external_tool")
+    return raw if isinstance(raw, dict) else {}
+
+
+def _is_memory_tool(tool: dict[str, Any]) -> bool:
+    name = str(tool.get("name", "")).strip().lower()
+    raw_tags = tool.get("tags")
+    tags = {
+        str(tag).strip().lower()
+        for tag in raw_tags
+        if str(tag).strip()
+    } if isinstance(raw_tags, list) else set()
+    return name.startswith("mnemos.") or "memory" in tags or "retrieval" in tags
+
+
+def _is_repo_tool(tool: dict[str, Any]) -> bool:
+    name = str(tool.get("name", "")).strip().lower()
+    raw_tags = tool.get("tags")
+    tags = {
+        str(tag).strip().lower()
+        for tag in raw_tags
+        if str(tag).strip()
+    } if isinstance(raw_tags, list) else set()
+    return name.startswith("cartographer.") or "repo" in tags or "context" in tags
+
+
+def _is_repo_or_memory_tool(tool: dict[str, Any]) -> bool:
+    return _is_repo_tool(tool) or _is_memory_tool(tool)
 
 
 def _preferred_code_execution_command(

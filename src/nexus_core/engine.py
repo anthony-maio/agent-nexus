@@ -34,6 +34,7 @@ from nexus_core.planner import (
     annotate_planner_steps,
     apply_follow_up_policy,
     apply_initial_plan_policy,
+    continue_tool_follow_up_sequence,
     plan_follow_up_steps,
     plan_steps_for_objective,
     request_next_steps,
@@ -184,12 +185,19 @@ class RunEngine:
             objective,
             allow_acquire=True,
         )
-        planned_steps = steps or await self._plan_next_steps(
-            objective=objective,
-            mode=mode,
-            existing_steps=[],
-            resolved_skills=resolved_skills,
-        )
+        if steps:
+            planned_steps = steps
+        else:
+            setup_steps = self._setup_steps_for_resolved_skills(
+                objective=objective,
+                resolved_skills=resolved_skills,
+            )
+            planned_steps = setup_steps or await self._plan_next_steps(
+                objective=objective,
+                mode=mode,
+                existing_steps=[],
+                resolved_skills=resolved_skills,
+            )
         run = self.repo.create_run(
             objective=objective,
             mode=mode.value,
@@ -236,7 +244,11 @@ class RunEngine:
             return self._annotate_skill_context(
                 annotate_planner_fallback(
                     annotate_planner_steps(
-                        plan_steps_for_objective(objective),
+                        plan_steps_for_objective(
+                            objective,
+                            skill_context=skill_context,
+                            external_tool_context=external_tool_context,
+                        ),
                         planner_source="rule",
                         planner_phase="initial",
                     ),
@@ -583,6 +595,37 @@ class RunEngine:
                 self.repo.mark_run_status(run_id, RunStatus.PENDING_APPROVAL.value)
                 return result
             verification_result = self._verification_result(result)
+            setup_failure_reason = self._setup_verification_failure_reason(
+                step=step,
+                result=result,
+                verification_result=verification_result,
+            )
+            if setup_failure_reason:
+                self.repo.merge_step_metadata(
+                    step_id,
+                    {
+                        **result.metadata,
+                        "verification_result": "failed",
+                        "setup_verification_result": "failed",
+                    },
+                )
+                self.repo.mark_step_status(
+                    step_id,
+                    StepStatus.FAILED.value,
+                    error_text=setup_failure_reason,
+                )
+                await self._update_capability_setup_state(
+                    run_id,
+                    status="failed",
+                    reason=setup_failure_reason,
+                    step_id=step_id,
+                )
+                await self._publish(
+                    run_id,
+                    "step.failed",
+                    self._step_event_payload(step, step_id=step_id, error=setup_failure_reason),
+                )
+                return None
             self.repo.mark_step_status(
                 step_id,
                 StepStatus.COMPLETED.value,
@@ -593,8 +636,15 @@ class RunEngine:
                 {
                     **result.metadata,
                     "verification_result": verification_result,
+                    **(
+                        {"setup_verification_result": "passed"}
+                        if self._is_skill_setup_step(step)
+                        else {}
+                    ),
                 },
             )
+            if self._is_skill_setup_step(step):
+                await self._refresh_capability_setup_state(run_id)
             self.repo.add_citations(
                 run_id=run_id,
                 step_id=step_id,
@@ -633,6 +683,13 @@ class RunEngine:
                 StepStatus.FAILED.value,
                 error_text=str(exc),
             )
+            if self._is_skill_setup_step(step):
+                await self._update_capability_setup_state(
+                    run_id,
+                    status="failed",
+                    reason=str(exc),
+                    step_id=step_id,
+                )
             await self._publish(
                 run_id,
                 "step.failed",
@@ -1213,18 +1270,85 @@ class RunEngine:
             return step
         return None
 
-    @staticmethod
     def _completion_recovery_steps(
+        self,
         run: dict[str, Any],
         verification: RunVerificationRecord,
     ) -> list[StepDefinition]:
         objective = str(run.get("objective", "")).strip()
         signals = verification.signals if isinstance(verification.signals, dict) else {}
+        last_completed = self._latest_completed_step(run)
+        sequence_step = self._completion_recovery_step_for_tool_sequence(
+            run=run,
+            completed_step=last_completed,
+        )
+        if sequence_step is not None:
+            return annotate_planner_steps(
+                [sequence_step],
+                planner_source="kernel",
+                planner_phase="completion_recovery",
+            )
         completed_actions = {
             str(item).strip().lower()
             for item in (signals.get("completed_actions") or [])
             if str(item).strip()
         }
+        if (
+            self._looks_like_memory_resume_objective(objective)
+            and not self._run_used_memory_tool(run)
+        ):
+            memory_tool = self._find_memory_tool_name()
+            if memory_tool:
+                return annotate_planner_steps(
+                    [
+                        StepDefinition(
+                            action_type="external_tool",
+                            instruction=json.dumps(
+                                {
+                                    "tool_name": memory_tool,
+                                    "arguments": {
+                                        "query": objective,
+                                        "scope": "task",
+                                        "reason": verification.reason,
+                                        "strategy": verification.strategy,
+                                    },
+                                }
+                            ),
+                        )
+                    ],
+                    planner_source="kernel",
+                    planner_phase="completion_recovery",
+                )
+        successful_execute_code_count = int(signals.get("successful_execute_code_count", 0) or 0)
+        mutating_code_action_count = int(signals.get("mutating_code_action_count", 0) or 0)
+        if (
+            verification.strategy == "coding"
+            and mutating_code_action_count <= 0
+            and successful_execute_code_count <= 0
+            and not self._run_used_repo_tool(run)
+        ):
+            repo_tool = self._find_repo_tool_name()
+            if repo_tool:
+                return annotate_planner_steps(
+                    [
+                        StepDefinition(
+                            action_type="external_tool",
+                            instruction=json.dumps(
+                                {
+                                    "tool_name": repo_tool,
+                                    "arguments": {
+                                        "objective": objective,
+                                        "scope": "repo",
+                                        "reason": verification.reason,
+                                        "strategy": verification.strategy,
+                                    },
+                                }
+                            ),
+                        )
+                    ],
+                    planner_source="kernel",
+                    planner_phase="completion_recovery",
+                )
         citation_count = int(signals.get("citation_count", 0) or 0)
         terminal_artifact_actions = {"export", "generate_report", "generate_chart", "generate_image"}
         if (
@@ -1243,8 +1367,6 @@ class RunEngine:
                 planner_source="kernel",
                 planner_phase="completion_recovery",
             )
-        successful_execute_code_count = int(signals.get("successful_execute_code_count", 0) or 0)
-        mutating_code_action_count = int(signals.get("mutating_code_action_count", 0) or 0)
         if (
             verification.strategy == "coding"
             and mutating_code_action_count > 0
@@ -1265,6 +1387,156 @@ class RunEngine:
                 planner_phase="completion_recovery",
             )
         return []
+
+    def _completion_recovery_step_for_tool_sequence(
+        self,
+        *,
+        run: dict[str, Any],
+        completed_step: dict[str, Any] | None,
+    ) -> StepDefinition | None:
+        if completed_step is None:
+            return None
+        metadata = (
+            completed_step.get("metadata")
+            if isinstance(completed_step.get("metadata"), dict)
+            else {}
+        )
+        raw_remaining = metadata.get("tool_follow_up_sequence_remaining")
+        if not isinstance(raw_remaining, list):
+            return None
+        remaining = [str(item).strip().lower() for item in raw_remaining if str(item).strip()]
+        if not remaining:
+            return None
+        existing_steps = run.get("steps") if isinstance(run.get("steps"), list) else []
+        step_result = self._step_result_from_record(completed_step)
+        return continue_tool_follow_up_sequence(
+            completed_step=completed_step,
+            objective=str(run.get("objective", "")),
+            result=step_result,
+            existing_steps=existing_steps,
+        )
+
+    @staticmethod
+    def _step_result_from_record(step: dict[str, Any]) -> StepExecutionResult:
+        metadata = step.get("metadata")
+        return StepExecutionResult(
+            output_text=str(step.get("output_text", "") or ""),
+            metadata=dict(metadata) if isinstance(metadata, dict) else {},
+        )
+
+    @staticmethod
+    def _looks_like_memory_resume_objective(objective: str) -> bool:
+        lowered = objective.lower()
+        return any(
+            hint in lowered
+            for hint in (
+                "resume",
+                "prior work",
+                "previous work",
+                "history",
+                "remember",
+                "memory",
+                "context from before",
+            )
+        )
+
+    def _find_memory_tool_name(self) -> str:
+        for tool in self._external_tool_context():
+            if not isinstance(tool, dict):
+                continue
+            name = str(tool.get("name", "")).strip()
+            lowered = name.lower()
+            raw_tags = tool.get("tags")
+            tags = (
+                {
+                    str(tag).strip().lower()
+                    for tag in raw_tags
+                    if str(tag).strip()
+                }
+                if isinstance(raw_tags, list)
+                else set()
+            )
+            if lowered.startswith("mnemos.") or "memory" in tags or "retrieval" in tags:
+                return name
+        return ""
+
+    def _find_repo_tool_name(self) -> str:
+        for tool in self._external_tool_context():
+            if not isinstance(tool, dict):
+                continue
+            name = str(tool.get("name", "")).strip()
+            lowered = name.lower()
+            raw_tags = tool.get("tags")
+            tags = (
+                {
+                    str(tag).strip().lower()
+                    for tag in raw_tags
+                    if str(tag).strip()
+                }
+                if isinstance(raw_tags, list)
+                else set()
+            )
+            if lowered.startswith("cartographer.") or "repo" in tags or "context" in tags:
+                return name
+        return ""
+
+    @staticmethod
+    def _run_used_memory_tool(run: dict[str, Any]) -> bool:
+        steps = run.get("steps")
+        if not isinstance(steps, list):
+            return False
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            metadata = step.get("metadata")
+            if not isinstance(metadata, dict):
+                continue
+            external_tool = metadata.get("external_tool")
+            if not isinstance(external_tool, dict):
+                continue
+            name = str(external_tool.get("name", "")).strip().lower()
+            raw_tags = external_tool.get("tags")
+            tags = (
+                {
+                    str(tag).strip().lower()
+                    for tag in raw_tags
+                    if str(tag).strip()
+                }
+                if isinstance(raw_tags, list)
+                else set()
+            )
+            if name.startswith("mnemos.") or "memory" in tags or "retrieval" in tags:
+                return True
+        return False
+
+    @staticmethod
+    def _run_used_repo_tool(run: dict[str, Any]) -> bool:
+        steps = run.get("steps")
+        if not isinstance(steps, list):
+            return False
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            metadata = step.get("metadata")
+            if not isinstance(metadata, dict):
+                continue
+            external_tool = metadata.get("external_tool")
+            if not isinstance(external_tool, dict):
+                continue
+            name = str(external_tool.get("name", "")).strip().lower()
+            raw_tags = external_tool.get("tags")
+            tags = (
+                {
+                    str(tag).strip().lower()
+                    for tag in raw_tags
+                    if str(tag).strip()
+                }
+                if isinstance(raw_tags, list)
+                else set()
+            )
+            if name.startswith("cartographer.") or "repo" in tags or "context" in tags:
+                return True
+        return False
 
     def _resolved_skills_for_objective(self, objective: str) -> list[SkillManifest]:
         if self.capability_resolver is None:
@@ -1292,6 +1564,11 @@ class RunEngine:
             resolved_skills,
             attribute="external_tools",
         )
+        preferred_planning_roles = RunEngine._merged_skill_values(
+            resolved_skills,
+            attribute="preferred_planning_roles",
+        )
+        setup_steps = RunEngine._merged_skill_setup_steps(resolved_skills)
         resolved_payload = [
             {
                 "name": skill.name,
@@ -1302,9 +1579,40 @@ class RunEngine:
                 "lifecycle_stage": skill.lifecycle_stage,
                 "capability_family": skill.capability_family,
                 "source_repo": skill.source_repo,
+                "preferred_planning_roles": list(skill.preferred_planning_roles),
                 "preferred_initial_actions": list(skill.preferred_initial_actions),
                 "preferred_follow_up_actions": list(skill.preferred_follow_up_actions),
                 "external_tools": list(skill.external_tools),
+                "external_tool_arguments": (
+                    {key: dict(value) for key, value in skill.external_tool_arguments.items()}
+                    if skill.external_tool_arguments
+                    else {}
+                ),
+                "external_tool_follow_up_actions": (
+                    {
+                        key: list(value)
+                        for key, value in skill.external_tool_follow_up_actions.items()
+                    }
+                    if skill.external_tool_follow_up_actions
+                    else {}
+                ),
+                "external_tool_follow_up_sequences": (
+                    {
+                        key: list(value)
+                        for key, value in skill.external_tool_follow_up_sequences.items()
+                    }
+                    if skill.external_tool_follow_up_sequences
+                    else {}
+                ),
+                "setup_steps": [
+                    {
+                        **step,
+                        "metadata": dict(step.get("metadata", {}))
+                        if isinstance(step.get("metadata"), dict)
+                        else {},
+                    }
+                    for step in skill.setup_steps
+                ],
                 "verification_signals": list(skill.verification_signals),
                 "required_artifact_kinds": list(skill.required_artifact_kinds),
             }
@@ -1322,6 +1630,11 @@ class RunEngine:
             capability_state["required_artifact_kinds"] = required_artifact_kinds
         if external_tools:
             capability_state["external_tools"] = external_tools
+        if preferred_planning_roles:
+            capability_state["preferred_planning_roles"] = preferred_planning_roles
+        if setup_steps:
+            capability_state["setup_steps"] = setup_steps
+            capability_state["setup_status"] = "pending"
         if isinstance(acquisition, dict) and acquisition:
             capability_state["skill_acquisition"] = {
                 "success": bool(acquisition.get("success")),
@@ -1351,6 +1664,26 @@ class RunEngine:
                 merged.append(value)
         return merged
 
+    @staticmethod
+    def _merged_skill_setup_steps(resolved_skills: list[SkillManifest]) -> list[dict[str, Any]]:
+        merged: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for skill in resolved_skills:
+            for step in skill.setup_steps:
+                fingerprint = json.dumps(step, sort_keys=True, default=str)
+                if fingerprint in seen:
+                    continue
+                seen.add(fingerprint)
+                merged.append(
+                    {
+                        **step,
+                        "metadata": dict(step.get("metadata", {}))
+                        if isinstance(step.get("metadata"), dict)
+                        else {},
+                    }
+                )
+        return merged
+
     def _external_tool_context(self) -> list[dict[str, Any]]:
         registry = self.external_tool_registry
         if registry is None or not hasattr(registry, "list_tools"):
@@ -1367,6 +1700,68 @@ class RunEngine:
                 if isinstance(payload, dict):
                     serialized.append(payload)
         return serialized
+
+    async def _update_capability_setup_state(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        reason: str = "",
+        step_id: str = "",
+    ) -> None:
+        run = self.repo.get_run(run_id)
+        if run is None:
+            return
+        metadata = run.get("metadata") if isinstance(run.get("metadata"), dict) else {}
+        capability_state = (
+            dict(metadata.get("capability_state"))
+            if isinstance(metadata.get("capability_state"), dict)
+            else {}
+        )
+        if not capability_state:
+            return
+        capability_state["setup_status"] = status.strip().lower()
+        if reason.strip():
+            capability_state["setup_failure_reason"] = reason.strip()
+        else:
+            capability_state.pop("setup_failure_reason", None)
+        if step_id.strip():
+            capability_state["setup_status_step_id"] = step_id.strip()
+        self.repo.merge_run_metadata(run_id, {"capability_state": capability_state})
+        await self._publish(run_id, "run.capability", capability_state)
+
+    async def _refresh_capability_setup_state(self, run_id: str) -> None:
+        run = self.repo.get_run(run_id)
+        if run is None:
+            return
+        steps = run.get("steps") if isinstance(run.get("steps"), list) else []
+        setup_steps = [step for step in steps if self._is_skill_setup_step(step)]
+        if not setup_steps:
+            return
+        if any(str(step.get("status", "")).strip().lower() == StepStatus.FAILED.value for step in setup_steps):
+            failed_step = next(
+                (
+                    step
+                    for step in reversed(setup_steps)
+                    if str(step.get("status", "")).strip().lower() == StepStatus.FAILED.value
+                ),
+                None,
+            )
+            await self._update_capability_setup_state(
+                run_id,
+                status="failed",
+                reason=str((failed_step or {}).get("error_text", "")).strip(),
+                step_id=str((failed_step or {}).get("id", "")),
+            )
+            return
+        if any(
+            str(step.get("status", "")).strip().lower()
+            in {StepStatus.PENDING.value, StepStatus.RUNNING.value, StepStatus.PENDING_APPROVAL.value}
+            for step in setup_steps
+        ):
+            await self._update_capability_setup_state(run_id, status="pending")
+            return
+        await self._update_capability_setup_state(run_id, status="ready")
 
     async def _record_kernel_decision(
         self,
@@ -1387,6 +1782,50 @@ class RunEngine:
         if reason.strip():
             payload["reason"] = reason.strip()
         await self._publish(run_id, "kernel.decision", payload)
+
+    @staticmethod
+    def _is_skill_setup_step(step: dict[str, Any]) -> bool:
+        metadata = step.get("metadata")
+        return isinstance(metadata, dict) and metadata.get("skill_setup") is True
+
+    def _setup_verification_failure_reason(
+        self,
+        *,
+        step: dict[str, Any],
+        result: StepExecutionResult,
+        verification_result: str,
+    ) -> str:
+        metadata = step.get("metadata")
+        if not isinstance(metadata, dict):
+            return ""
+        raw_expectations = metadata.get("setup_expectations")
+        if isinstance(raw_expectations, str):
+            expectations = [item.strip().lower() for item in raw_expectations.split(",") if item.strip()]
+        elif isinstance(raw_expectations, list):
+            expectations = [str(item).strip().lower() for item in raw_expectations if str(item).strip()]
+        else:
+            expectations = []
+        if not expectations:
+            return ""
+        result_metadata = result.metadata if isinstance(result.metadata, dict) else {}
+        for expectation in expectations:
+            if expectation == "output" and str(result.output_text or "").strip():
+                continue
+            if expectation in {"citation", "citations"} and result.citations:
+                continue
+            if expectation in {"artifact", "artifacts"} and result.artifacts:
+                continue
+            if expectation == "tool_result" and isinstance(result_metadata.get("tool_result"), dict):
+                continue
+            if expectation == "page_context" and any(
+                result_metadata.get(key)
+                for key in ("current_url", "page_title", "page_excerpt", "page_affordances")
+            ):
+                continue
+            if expectation in {"command_success", "verification_passed"} and verification_result == "passed":
+                continue
+            return f"Skill setup step did not satisfy required readiness signal `{expectation}`."
+        return ""
 
     @staticmethod
     def _kernel_strategy_snapshot(
@@ -1432,11 +1871,25 @@ class RunEngine:
                 if isinstance(last_completed_step.get("metadata"), dict)
                 else {}
             )
+            raw_remaining = last_metadata.get("tool_follow_up_sequence_remaining")
+            remaining_actions = (
+                [str(item).strip().lower() for item in raw_remaining if str(item).strip()]
+                if isinstance(raw_remaining, list)
+                else []
+            )
             decision = str(last_metadata.get("kernel_decision", "")).strip().lower()
-            tactic = RunEngine._tactic_after_decision(last_action, decision)
-            if decision:
+            if remaining_actions:
+                tactic = "sequence_follow_up"
+                tactic_reason = (
+                    "Capability-declared tool follow-up sequence still has pending actions: "
+                    + ", ".join(remaining_actions)
+                    + "."
+                )
+            else:
+                tactic = RunEngine._tactic_after_decision(last_action, decision)
+            if decision and not remaining_actions:
                 tactic_reason = f"Last completed step decided to {decision.replace('_', ' ')}."
-            elif last_action:
+            elif last_action and not remaining_actions:
                 tactic_reason = f"Last completed step was {last_action}."
         if phase == "awaiting_approval":
             tactic = "approval"
@@ -1661,6 +2114,86 @@ class RunEngine:
                 )
             )
         return annotated
+
+    @staticmethod
+    def _setup_steps_for_resolved_skills(
+        *,
+        objective: str,
+        resolved_skills: list[SkillManifest],
+    ) -> list[StepDefinition]:
+        if not resolved_skills:
+            return []
+        rendered: list[StepDefinition] = []
+        seen: set[str] = set()
+        for skill in resolved_skills:
+            for raw_step in skill.setup_steps:
+                action_type = str(raw_step.get("action_type", "")).strip().lower()
+                if not action_type:
+                    continue
+                instruction_value = RunEngine._render_setup_value(
+                    raw_step.get("instruction", ""),
+                    objective=objective,
+                    skill=skill,
+                )
+                instruction = (
+                    instruction_value
+                    if isinstance(instruction_value, str)
+                    else json.dumps(instruction_value)
+                )
+                metadata = raw_step.get("metadata")
+                rendered_metadata = RunEngine._render_setup_value(
+                    metadata if isinstance(metadata, dict) else {},
+                    objective=objective,
+                    skill=skill,
+                )
+                step_metadata = dict(rendered_metadata) if isinstance(rendered_metadata, dict) else {}
+                step_metadata.setdefault("planner_source", "skill")
+                step_metadata.setdefault("planner_phase", "setup")
+                step_metadata.setdefault("skill_setup", True)
+                step_metadata.setdefault("skill_setup_source", skill.name)
+                fingerprint = json.dumps(
+                    {
+                        "action_type": action_type,
+                        "instruction": instruction,
+                        "metadata": step_metadata,
+                    },
+                    sort_keys=True,
+                )
+                if fingerprint in seen:
+                    continue
+                seen.add(fingerprint)
+                rendered.append(
+                    StepDefinition(
+                        action_type=action_type,
+                        instruction=instruction,
+                        metadata=step_metadata,
+                    )
+                )
+        return rendered
+
+    @staticmethod
+    def _render_setup_value(value: Any, *, objective: str, skill: SkillManifest) -> Any:
+        replacements = {
+            "objective": objective,
+            "skill_name": skill.name,
+            "skill_path": skill.path,
+        }
+        if isinstance(value, str):
+            rendered = value
+            for key, replacement in replacements.items():
+                rendered = rendered.replace(f"{{{key}}}", replacement)
+            return rendered
+        if isinstance(value, list):
+            return [
+                RunEngine._render_setup_value(item, objective=objective, skill=skill)
+                for item in value
+            ]
+        if isinstance(value, dict):
+            return {
+                str(key): RunEngine._render_setup_value(item, objective=objective, skill=skill)
+                for key, item in value.items()
+            }
+        return value
 
     @staticmethod
     def _parse_delegate_payload(instruction: str) -> DelegationStepPayload:

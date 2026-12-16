@@ -553,6 +553,7 @@ def _write_skill(
     description: str,
     preferred_initial_actions: str = "",
     preferred_follow_up_actions: str = "",
+    external_tools: str = "",
     verification_signals: str = "",
     required_artifact_kinds: str = "",
 ) -> Path:
@@ -567,6 +568,8 @@ def _write_skill(
         frontmatter.append(f"preferred_initial_actions: {preferred_initial_actions}")
     if preferred_follow_up_actions:
         frontmatter.append(f"preferred_follow_up_actions: {preferred_follow_up_actions}")
+    if external_tools:
+        frontmatter.append(f"external_tools: {external_tools}")
     if verification_signals:
         frontmatter.append(f"verification_signals: {verification_signals}")
     if required_artifact_kinds:
@@ -595,6 +598,9 @@ def _write_synthesis_sidecar(
     lifecycle_stage: str = "draft",
     capability_family: str = "",
     repo: str = "",
+    preferred_planning_roles: list[str] | None = None,
+    external_tool_arguments: dict[str, object] | None = None,
+    setup_steps: list[dict[str, object]] | None = None,
 ) -> None:
     skill_dir = root / folder
     skill_dir.mkdir(parents=True, exist_ok=True)
@@ -607,6 +613,12 @@ def _write_synthesis_sidecar(
         payload["capability_family"] = capability_family
     if repo:
         payload["repo"] = repo
+    if preferred_planning_roles:
+        payload["preferred_planning_roles"] = preferred_planning_roles
+    if external_tool_arguments:
+        payload["external_tool_arguments"] = external_tool_arguments
+    if setup_steps:
+        payload["setup_steps"] = setup_steps
     (skill_dir / ".synthesis.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
@@ -1090,6 +1102,209 @@ def test_manual_run_executes_registered_stdio_external_tool(tmp_path: Path) -> N
     assert payload["steps"][0]["metadata"]["external_tool"]["name"] == "c2.status"
 
 
+def test_skill_declared_external_tool_bootstraps_run(tmp_path: Path) -> None:
+    script_path = _write_fake_stdio_mcp_server(tmp_path)
+    tool_config = json.dumps(
+        [
+            {
+                "name": "mnemos.retrieve",
+                "description": "Retrieve scoped memory from Mnemos.",
+                "source": "mcp://mnemos",
+                "transport": {
+                    "kind": "stdio",
+                    "command": [sys.executable, str(script_path)],
+                },
+            }
+        ]
+    )
+    skill_root = tmp_path / "skills"
+    _write_skill(
+        skill_root,
+        "memory-helper",
+        name="memory-helper",
+        description="Retrieve scoped memory and repo maps from external tools.",
+        external_tools="mnemos.retrieve",
+    )
+    client = _client(
+        tmp_path,
+        execution_adapter=ExternalToolDispatchExecutionAdapter(
+            base_adapter=FakeExecutionAdapter(tmp_path),
+            tool_registry=parse_external_tool_config(tool_config),
+            tool_invoker=StdioExternalToolInvoker(timeout_sec=10.0),
+        ),
+        settings_overrides={
+            "APP_EXTERNAL_TOOL_CONFIG": tool_config,
+            "APP_SKILL_PATHS": str(skill_root),
+        },
+    )
+    headers = _auth_header(client)
+
+    create = client.post(
+        "/runs",
+        headers=headers,
+        json={
+            "objective": "Retrieve payment retry memory for the current objective",
+            "mode": "manual",
+        },
+    )
+
+    assert create.status_code == 200
+    run = create.json()
+    assert run["steps"][0]["action_type"] == "external_tool"
+    assert run["steps"][0]["status"] == "completed"
+    assert run["metadata"]["capability_state"]["external_tools"] == ["mnemos.retrieve"]
+
+
+def test_skill_declared_external_tool_uses_synthesis_argument_defaults(tmp_path: Path) -> None:
+    script_path = _write_fake_stdio_mcp_server(tmp_path)
+    tool_config = json.dumps(
+        [
+            {
+                "name": "mnemos.retrieve",
+                "description": "Retrieve scoped memory from Mnemos.",
+                "source": "mcp://mnemos",
+                "transport": {
+                    "kind": "stdio",
+                    "command": [sys.executable, str(script_path)],
+                },
+            }
+        ]
+    )
+    skill_root = tmp_path / "skills"
+    _write_skill(
+        skill_root,
+        "memory-helper",
+        name="memory-helper",
+        description="Retrieve scoped memory and repo maps from external tools.",
+        external_tools="mnemos.retrieve",
+    )
+    _write_synthesis_sidecar(
+        skill_root,
+        "memory-helper",
+        source_type="canonical",
+        trust_level="trusted",
+        lifecycle_stage="stable",
+        external_tool_arguments={
+            "mnemos.retrieve": {
+                "query": "{objective}",
+                "scope": "task",
+            }
+        },
+    )
+    client = _client(
+        tmp_path,
+        execution_adapter=ExternalToolDispatchExecutionAdapter(
+            base_adapter=FakeExecutionAdapter(tmp_path),
+            tool_registry=parse_external_tool_config(tool_config),
+            tool_invoker=StdioExternalToolInvoker(timeout_sec=10.0),
+        ),
+        settings_overrides={
+            "APP_EXTERNAL_TOOL_CONFIG": tool_config,
+            "APP_SKILL_PATHS": str(skill_root),
+        },
+    )
+    headers = _auth_header(client)
+    objective = "Retrieve payment retry memory for the current objective"
+
+    create = client.post(
+        "/runs",
+        headers=headers,
+        json={
+            "objective": objective,
+            "mode": "manual",
+        },
+    )
+
+    assert create.status_code == 200
+    run = create.json()
+    first_step = run["steps"][0]
+    assert first_step["action_type"] == "external_tool"
+    assert first_step["metadata"]["tool_result"]["echo"]["query"] == objective
+    assert first_step["metadata"]["tool_result"]["echo"]["scope"] == "task"
+
+
+def test_coding_run_defaults_to_cartograph_external_tool_when_available(tmp_path: Path) -> None:
+    script_path = _write_fake_stdio_mcp_server(tmp_path)
+    tool_config = json.dumps(
+        [
+            {
+                "name": "cartographer.map_repo",
+                "description": "Build a scoped repository map.",
+                "source": "mcp://cartographer",
+                "tags": ["repo", "context"],
+                "transport": {
+                    "kind": "stdio",
+                    "command": [sys.executable, str(script_path)],
+                },
+            }
+        ]
+    )
+    client = _client(
+        tmp_path,
+        execution_adapter=ExternalToolDispatchExecutionAdapter(
+            base_adapter=FakeExecutionAdapter(tmp_path),
+            tool_registry=parse_external_tool_config(tool_config),
+            tool_invoker=StdioExternalToolInvoker(timeout_sec=10.0),
+        ),
+        settings_overrides={"APP_EXTERNAL_TOOL_CONFIG": tool_config},
+    )
+    headers = _auth_header(client)
+    objective = "Implement a fix in the repo for payment retry handling"
+
+    create = client.post(
+        "/runs",
+        headers=headers,
+        json={"objective": objective, "mode": "manual"},
+    )
+
+    assert create.status_code == 200
+    run = create.json()
+    assert run["steps"][0]["action_type"] == "external_tool"
+    assert run["steps"][0]["metadata"]["external_tool"]["name"] == "cartographer.map_repo"
+    assert run["steps"][0]["metadata"]["tool_result"]["echo"]["objective"] == objective
+
+
+def test_resume_run_defaults_to_mnemos_external_tool_when_available(tmp_path: Path) -> None:
+    script_path = _write_fake_stdio_mcp_server(tmp_path)
+    tool_config = json.dumps(
+        [
+            {
+                "name": "mnemos.retrieve",
+                "description": "Retrieve scoped memory from Mnemos.",
+                "source": "mcp://mnemos",
+                "tags": ["memory", "retrieval"],
+                "transport": {
+                    "kind": "stdio",
+                    "command": [sys.executable, str(script_path)],
+                },
+            }
+        ]
+    )
+    client = _client(
+        tmp_path,
+        execution_adapter=ExternalToolDispatchExecutionAdapter(
+            base_adapter=FakeExecutionAdapter(tmp_path),
+            tool_registry=parse_external_tool_config(tool_config),
+            tool_invoker=StdioExternalToolInvoker(timeout_sec=10.0),
+        ),
+        settings_overrides={"APP_EXTERNAL_TOOL_CONFIG": tool_config},
+    )
+    headers = _auth_header(client)
+    objective = "Resume prior work on payment retry handling"
+
+    create = client.post(
+        "/runs",
+        headers=headers,
+        json={"objective": objective, "mode": "manual"},
+    )
+
+    assert create.status_code == 200
+    run = create.json()
+    assert run["steps"][0]["action_type"] == "external_tool"
+    assert run["steps"][0]["metadata"]["external_tool"]["name"] == "mnemos.retrieve"
+    assert run["steps"][0]["metadata"]["tool_result"]["echo"]["query"] == objective
+
+
 def test_list_skills_includes_synthesis_host_and_canonical_roots(tmp_path: Path) -> None:
     synthesis_root = tmp_path / "synthesis-project"
     host_root = tmp_path / "installed-skills"
@@ -1373,6 +1588,47 @@ def test_run_capability_state_preserves_synthesis_governance_metadata(tmp_path: 
     assert resolved["source_repo"] == "anthony-maio/synthesis-skills"
 
 
+def test_run_capability_state_preserves_skill_planning_role_preferences(tmp_path: Path) -> None:
+    skill_root = tmp_path / "skills"
+    _write_skill(
+        skill_root,
+        "chart-maker",
+        name="chart-maker",
+        description="Generate charts from tabular data.",
+    )
+    _write_synthesis_sidecar(
+        skill_root,
+        "chart-maker",
+        preferred_planning_roles=["planning.artifact", "planning.initial.artifact"],
+    )
+    client = _client(
+        tmp_path,
+        settings_overrides={"APP_SKILL_PATHS": str(skill_root)},
+    )
+    headers = _auth_header(client)
+
+    create = client.post(
+        "/runs",
+        headers=headers,
+        json={
+            "objective": "Generate a chart from CSV sales data and summarize it",
+            "mode": "manual",
+        },
+    )
+
+    assert create.status_code == 200
+    run = create.json()
+    resolved = run["metadata"]["capability_state"]["resolved_skills"][0]
+    assert resolved["preferred_planning_roles"] == [
+        "planning.artifact",
+        "planning.initial.artifact",
+    ]
+    assert run["metadata"]["capability_state"]["preferred_planning_roles"] == [
+        "planning.artifact",
+        "planning.initial.artifact",
+    ]
+
+
 def test_skill_preferred_initial_actions_bias_rule_bootstrap(tmp_path: Path) -> None:
     skill_root = tmp_path / "skills"
     _write_skill(
@@ -1408,6 +1664,155 @@ def test_skill_preferred_initial_actions_bias_rule_bootstrap(tmp_path: Path) -> 
     ]
     assert run["steps"][0]["metadata"]["skill_names"] == ["chart-maker"]
     assert run["metadata"]["capability_state"]["skill_names"] == ["chart-maker"]
+
+
+def test_skill_setup_steps_seed_run_with_rendered_external_tool_preflight(tmp_path: Path) -> None:
+    skill_root = tmp_path / "skills"
+    _write_skill(
+        skill_root,
+        "memory-helper",
+        name="memory-helper",
+        description="Retrieve prior task memory before continuing resume work.",
+        external_tools="mnemos.retrieve",
+    )
+    _write_synthesis_sidecar(
+        skill_root,
+        "memory-helper",
+        setup_steps=[
+            {
+                "action_type": "external_tool",
+                "instruction": {
+                    "tool_name": "mnemos.retrieve",
+                    "arguments": {"query": "{objective}", "scope": "task"},
+                },
+                "metadata": {"setup_kind": "memory_restore"},
+            }
+        ],
+    )
+    script_path = _write_fake_stdio_mcp_server(tmp_path)
+    tool_config = json.dumps(
+        [
+            {
+                "name": "mnemos.retrieve",
+                "description": "Retrieve scoped memory from Mnemos.",
+                "source": "mcp://mnemos",
+                "tags": ["memory", "retrieval"],
+                "transport": {
+                    "kind": "stdio",
+                    "command": [sys.executable, str(script_path)],
+                },
+            }
+        ]
+    )
+    client = _client(
+        tmp_path,
+        execution_adapter=ExternalToolDispatchExecutionAdapter(
+            base_adapter=FakeExecutionAdapter(tmp_path),
+            tool_registry=parse_external_tool_config(tool_config),
+            tool_invoker=StdioExternalToolInvoker(timeout_sec=10.0),
+        ),
+        settings_overrides={
+            "APP_SKILL_PATHS": str(skill_root),
+            "APP_EXTERNAL_TOOL_CONFIG": tool_config,
+        },
+    )
+    headers = _auth_header(client)
+    objective = "Resume prior work on payment retry handling"
+
+    create = client.post(
+        "/runs",
+        headers=headers,
+        json={"objective": objective, "mode": "manual"},
+    )
+
+    assert create.status_code == 200
+    run = create.json()
+    first_step = run["steps"][0]
+    assert first_step["action_type"] == "external_tool"
+    assert first_step["metadata"]["planner_source"] == "skill"
+    assert first_step["metadata"]["planner_phase"] == "setup"
+    assert first_step["metadata"]["skill_setup"] is True
+    assert first_step["metadata"]["skill_setup_source"] == "memory-helper"
+    assert first_step["metadata"]["setup_verification_result"] == "passed"
+    assert first_step["metadata"]["tool_result"]["echo"]["query"] == objective
+    assert run["metadata"]["capability_state"]["setup_steps"][0]["action_type"] == "external_tool"
+    assert run["metadata"]["capability_state"]["setup_status"] == "ready"
+    assert (
+        run["metadata"]["capability_state"]["resolved_skills"][0]["setup_steps"][0]["metadata"]["setup_kind"]
+        == "memory_restore"
+    )
+
+
+def test_skill_setup_expectations_fail_run_when_readiness_signal_missing(tmp_path: Path) -> None:
+    skill_root = tmp_path / "skills"
+    _write_skill(
+        skill_root,
+        "memory-helper",
+        name="memory-helper",
+        description="Retrieve prior task memory before continuing resume work.",
+        external_tools="mnemos.retrieve",
+    )
+    _write_synthesis_sidecar(
+        skill_root,
+        "memory-helper",
+        setup_steps=[
+            {
+                "action_type": "external_tool",
+                "instruction": {
+                    "tool_name": "mnemos.retrieve",
+                    "arguments": {"query": "{objective}", "scope": "task"},
+                },
+                "metadata": {
+                    "setup_kind": "memory_restore",
+                    "setup_expectations": ["page_context"],
+                },
+            }
+        ],
+    )
+    script_path = _write_fake_stdio_mcp_server(tmp_path)
+    tool_config = json.dumps(
+        [
+            {
+                "name": "mnemos.retrieve",
+                "description": "Retrieve scoped memory from Mnemos.",
+                "source": "mcp://mnemos",
+                "tags": ["memory", "retrieval"],
+                "transport": {
+                    "kind": "stdio",
+                    "command": [sys.executable, str(script_path)],
+                },
+            }
+        ]
+    )
+    client = _client(
+        tmp_path,
+        execution_adapter=ExternalToolDispatchExecutionAdapter(
+            base_adapter=FakeExecutionAdapter(tmp_path),
+            tool_registry=parse_external_tool_config(tool_config),
+            tool_invoker=StdioExternalToolInvoker(timeout_sec=10.0),
+        ),
+        settings_overrides={
+            "APP_SKILL_PATHS": str(skill_root),
+            "APP_EXTERNAL_TOOL_CONFIG": tool_config,
+        },
+    )
+    headers = _auth_header(client)
+
+    create = client.post(
+        "/runs",
+        headers=headers,
+        json={"objective": "Resume prior work on payment retry handling", "mode": "manual"},
+    )
+
+    assert create.status_code == 200
+    run = create.json()
+    assert run["status"] == "failed"
+    first_step = run["steps"][0]
+    assert first_step["status"] == "failed"
+    assert "readiness signal `page_context`" in first_step["error_text"]
+    assert first_step["metadata"]["setup_verification_result"] == "failed"
+    assert run["metadata"]["capability_state"]["setup_status"] == "failed"
+    assert "readiness signal `page_context`" in run["metadata"]["capability_state"]["setup_failure_reason"]
 
 
 def test_run_lifecycle_with_approval_and_promotion(tmp_path: Path) -> None:
@@ -3244,6 +3649,148 @@ def test_kernel_completion_recovery_adds_code_verification_for_coding_runs(tmp_p
     assert verification["result"] == "verified"
     assert verification["signals"]["mutating_code_action_count"] == 1
     assert verification["signals"]["successful_execute_code_count"] == 1
+
+    timeline = client.get(f"/runs/{run['id']}/timeline", headers=headers)
+    assert timeline.status_code == 200
+    recovery_events = [
+        item
+        for item in timeline.json()["timeline"]
+        if item["type"] == "kernel.decision" and item.get("reason") == "completion_recovery"
+    ]
+    assert recovery_events
+
+
+def test_kernel_completion_recovery_uses_mnemos_for_resume_runs(tmp_path: Path) -> None:
+    script_path = _write_fake_stdio_mcp_server(tmp_path)
+    tool_config = json.dumps(
+        [
+            {
+                "name": "mnemos.retrieve",
+                "description": "Retrieve scoped memory from Mnemos.",
+                "source": "mcp://mnemos",
+                "tags": ["memory", "retrieval"],
+                "transport": {
+                    "kind": "stdio",
+                    "command": [sys.executable, str(script_path)],
+                },
+            }
+        ]
+    )
+    client = _client_with_planner(
+        tmp_path,
+        adaptive_planner=NoFollowUpPlanner(),
+        execution_adapter=ExternalToolDispatchExecutionAdapter(
+            base_adapter=FakeExecutionAdapter(tmp_path),
+            tool_registry=parse_external_tool_config(tool_config),
+            tool_invoker=StdioExternalToolInvoker(timeout_sec=10.0),
+        ),
+        settings_overrides={
+            "APP_EXTERNAL_TOOL_CONFIG": tool_config,
+            "APP_KERNEL_MAX_COMPLETION_RECOVERY_ATTEMPTS": 1,
+        },
+    )
+    headers = _auth_header(client)
+
+    create = client.post(
+        "/runs",
+        headers=headers,
+        json={
+            "objective": "Resume prior work on payment retry handling",
+            "mode": "manual",
+            "steps": [
+                {
+                    "action_type": "read_file",
+                    "instruction": json.dumps({"path": "notes/status.md"}),
+                }
+            ],
+        },
+    )
+    assert create.status_code == 200
+    run = create.json()
+
+    assert run["status"] == "completed"
+    action_types = [step["action_type"] for step in run["steps"]]
+    assert action_types.count("external_tool") == 1
+    memory_step = next(
+        step for step in run["steps"] if step["action_type"] == "external_tool"
+    )
+    assert memory_step["metadata"]["external_tool"]["name"] == "mnemos.retrieve"
+    assert memory_step["metadata"]["tool_result"]["echo"]["query"] == (
+        "Resume prior work on payment retry handling"
+    )
+    verification = run["metadata"]["run_verification"]
+    assert verification["result"] == "provisional"
+
+    timeline = client.get(f"/runs/{run['id']}/timeline", headers=headers)
+    assert timeline.status_code == 200
+    recovery_events = [
+        item
+        for item in timeline.json()["timeline"]
+        if item["type"] == "kernel.decision" and item.get("reason") == "completion_recovery"
+    ]
+    assert recovery_events
+
+
+def test_kernel_completion_recovery_uses_cartograph_for_stalled_coding_runs(tmp_path: Path) -> None:
+    script_path = _write_fake_stdio_mcp_server(tmp_path)
+    tool_config = json.dumps(
+        [
+            {
+                "name": "cartographer.map_repo",
+                "description": "Build a scoped repository map.",
+                "source": "mcp://cartographer",
+                "tags": ["repo", "context"],
+                "transport": {
+                    "kind": "stdio",
+                    "command": [sys.executable, str(script_path)],
+                },
+            }
+        ]
+    )
+    client = _client_with_planner(
+        tmp_path,
+        adaptive_planner=NoFollowUpPlanner(),
+        execution_adapter=ExternalToolDispatchExecutionAdapter(
+            base_adapter=FakeExecutionAdapter(tmp_path),
+            tool_registry=parse_external_tool_config(tool_config),
+            tool_invoker=StdioExternalToolInvoker(timeout_sec=10.0),
+        ),
+        settings_overrides={
+            "APP_EXTERNAL_TOOL_CONFIG": tool_config,
+            "APP_KERNEL_MAX_COMPLETION_RECOVERY_ATTEMPTS": 1,
+        },
+    )
+    headers = _auth_header(client)
+
+    create = client.post(
+        "/runs",
+        headers=headers,
+        json={
+            "objective": "Implement retry backoff in the repo",
+            "mode": "manual",
+            "steps": [
+                {
+                    "action_type": "list_files",
+                    "instruction": json.dumps({"path": "."}),
+                }
+            ],
+        },
+    )
+    assert create.status_code == 200
+    run = create.json()
+
+    assert run["status"] == "completed"
+    action_types = [step["action_type"] for step in run["steps"]]
+    assert action_types.count("external_tool") == 1
+    repo_step = next(
+        step for step in run["steps"] if step["action_type"] == "external_tool"
+    )
+    assert repo_step["metadata"]["external_tool"]["name"] == "cartographer.map_repo"
+    assert repo_step["metadata"]["tool_result"]["echo"]["objective"] == (
+        "Implement retry backoff in the repo"
+    )
+    verification = run["metadata"]["run_verification"]
+    assert verification["result"] == "provisional"
 
     timeline = client.get(f"/runs/{run['id']}/timeline", headers=headers)
     assert timeline.status_code == 200

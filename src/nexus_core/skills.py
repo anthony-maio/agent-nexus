@@ -55,9 +55,14 @@ class SkillManifest:
     lifecycle_stage: str = ""
     capability_family: str = ""
     source_repo: str = ""
+    preferred_planning_roles: tuple[str, ...] = ()
     preferred_initial_actions: tuple[str, ...] = ()
     preferred_follow_up_actions: tuple[str, ...] = ()
     external_tools: tuple[str, ...] = ()
+    external_tool_arguments: dict[str, dict[str, Any]] | None = None
+    external_tool_follow_up_actions: dict[str, tuple[str, ...]] | None = None
+    external_tool_follow_up_sequences: dict[str, tuple[str, ...]] | None = None
+    setup_steps: tuple[dict[str, Any], ...] = ()
     verification_signals: tuple[str, ...] = ()
     required_artifact_kinds: tuple[str, ...] = ()
 
@@ -82,12 +87,36 @@ class SkillManifest:
             payload["capability_family"] = self.capability_family
         if self.source_repo:
             payload["source_repo"] = self.source_repo
+        if self.preferred_planning_roles:
+            payload["preferred_planning_roles"] = list(self.preferred_planning_roles)
         if self.preferred_initial_actions:
             payload["preferred_initial_actions"] = list(self.preferred_initial_actions)
         if self.preferred_follow_up_actions:
             payload["preferred_follow_up_actions"] = list(self.preferred_follow_up_actions)
         if self.external_tools:
             payload["external_tools"] = list(self.external_tools)
+        if self.external_tool_arguments:
+            payload["external_tool_arguments"] = {
+                key: dict(value) for key, value in self.external_tool_arguments.items()
+            }
+        if self.external_tool_follow_up_actions:
+            payload["external_tool_follow_up_actions"] = {
+                key: list(value) for key, value in self.external_tool_follow_up_actions.items()
+            }
+        if self.external_tool_follow_up_sequences:
+            payload["external_tool_follow_up_sequences"] = {
+                key: list(value) for key, value in self.external_tool_follow_up_sequences.items()
+            }
+        if self.setup_steps:
+            payload["setup_steps"] = [
+                {
+                    **step,
+                    "metadata": dict(step.get("metadata", {}))
+                    if isinstance(step.get("metadata"), dict)
+                    else {},
+                }
+                for step in self.setup_steps
+            ]
         if self.verification_signals:
             payload["verification_signals"] = list(self.verification_signals)
         if self.required_artifact_kinds:
@@ -219,6 +248,7 @@ def _parse_skill_manifest(path: Path) -> SkillManifest | None:
     if not name:
         return None
     synthesis_metadata = _read_synthesis_sidecar(path.parent)
+    runtime_metadata = _read_synthesis_runtime_extension(synthesis_metadata)
     return SkillManifest(
         name=name,
         description=description,
@@ -229,20 +259,62 @@ def _parse_skill_manifest(path: Path) -> SkillManifest | None:
         lifecycle_stage=_normalized_sidecar_value(synthesis_metadata.get("lifecycle_stage")),
         capability_family=_normalized_sidecar_value(synthesis_metadata.get("capability_family")),
         source_repo=_normalized_sidecar_value(synthesis_metadata.get("repo")),
-        preferred_initial_actions=_parse_action_list(
-            str(frontmatter.get("preferred_initial_actions", ""))
+        preferred_planning_roles=_normalize_sidecar_identifier_list(
+            runtime_metadata.get("preferred_planning_roles")
+            or runtime_metadata.get("planning_roles")
+            or runtime_metadata.get("model_roles")
+            or synthesis_metadata.get("preferred_planning_roles")
+            or synthesis_metadata.get("planning_roles")
+            or synthesis_metadata.get("model_roles")
         ),
-        preferred_follow_up_actions=_parse_action_list(
-            str(frontmatter.get("preferred_follow_up_actions", ""))
+        preferred_initial_actions=_normalize_action_values(
+            runtime_metadata.get("preferred_initial_actions")
+            or synthesis_metadata.get("preferred_initial_actions")
+            or frontmatter.get("preferred_initial_actions", "")
         ),
-        external_tools=_parse_identifier_list(
-            str(frontmatter.get("external_tools", ""))
+        preferred_follow_up_actions=_normalize_action_values(
+            runtime_metadata.get("preferred_follow_up_actions")
+            or synthesis_metadata.get("preferred_follow_up_actions")
+            or frontmatter.get("preferred_follow_up_actions", "")
         ),
-        verification_signals=_parse_identifier_list(
-            str(frontmatter.get("verification_signals", ""))
+        external_tools=_normalize_identifier_values(
+            runtime_metadata.get("external_tools")
+            or synthesis_metadata.get("external_tools")
+            or frontmatter.get("external_tools", "")
         ),
-        required_artifact_kinds=_parse_identifier_list(
-            str(frontmatter.get("required_artifact_kinds", ""))
+        external_tool_arguments=_normalize_external_tool_arguments(
+            runtime_metadata.get("external_tool_arguments")
+            or runtime_metadata.get("tool_arguments")
+            or synthesis_metadata.get("external_tool_arguments")
+            or synthesis_metadata.get("tool_arguments")
+        ),
+        external_tool_follow_up_actions=_normalize_external_tool_follow_up_actions(
+            runtime_metadata.get("external_tool_follow_up_actions")
+            or runtime_metadata.get("tool_follow_up_actions")
+            or synthesis_metadata.get("external_tool_follow_up_actions")
+            or synthesis_metadata.get("tool_follow_up_actions")
+        ),
+        external_tool_follow_up_sequences=_normalize_external_tool_follow_up_actions(
+            runtime_metadata.get("external_tool_follow_up_sequences")
+            or runtime_metadata.get("tool_follow_up_sequences")
+            or synthesis_metadata.get("external_tool_follow_up_sequences")
+            or synthesis_metadata.get("tool_follow_up_sequences")
+        ),
+        setup_steps=_normalize_setup_steps(
+            runtime_metadata.get("setup_steps")
+            or runtime_metadata.get("preflight_steps")
+            or synthesis_metadata.get("setup_steps")
+            or synthesis_metadata.get("preflight_steps")
+        ),
+        verification_signals=_normalize_identifier_values(
+            runtime_metadata.get("verification_signals")
+            or synthesis_metadata.get("verification_signals")
+            or frontmatter.get("verification_signals", "")
+        ),
+        required_artifact_kinds=_normalize_identifier_values(
+            runtime_metadata.get("required_artifact_kinds")
+            or synthesis_metadata.get("required_artifact_kinds")
+            or frontmatter.get("required_artifact_kinds", "")
         ),
     )
 
@@ -285,6 +357,18 @@ def _read_synthesis_sidecar(skill_dir: Path) -> dict[str, Any]:
     except json.JSONDecodeError:
         return {}
     return payload if isinstance(payload, dict) else {}
+
+
+def _read_synthesis_runtime_extension(payload: dict[str, Any]) -> dict[str, Any]:
+    extensions = payload.get("extensions")
+    if isinstance(extensions, dict):
+        nexus_extension = extensions.get("nexus")
+        if isinstance(nexus_extension, dict):
+            return nexus_extension
+    runtime_contract = payload.get("runtime_contract")
+    if isinstance(runtime_contract, dict):
+        return runtime_contract
+    return {}
 
 
 def _heading_name(body: str) -> str:
@@ -348,6 +432,30 @@ def _parse_action_list(raw: str) -> tuple[str, ...]:
     return _parse_identifier_list(raw, replace_spaces=True)
 
 
+def _normalize_action_values(raw: Any) -> tuple[str, ...]:
+    return _normalize_identifier_values(raw, replace_spaces=True)
+
+
+def _normalize_identifier_values(raw: Any, *, replace_spaces: bool = False) -> tuple[str, ...]:
+    if isinstance(raw, list):
+        values = raw
+    elif isinstance(raw, str):
+        values = raw.replace("|", ",").split(",")
+    else:
+        return ()
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        value = str(item).strip().lower()
+        if replace_spaces:
+            value = value.replace(" ", "_")
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        normalized.append(value)
+    return tuple(normalized)
+
+
 def _parse_identifier_list(raw: str, *, replace_spaces: bool = False) -> tuple[str, ...]:
     if not raw.strip():
         return ()
@@ -368,6 +476,88 @@ def _normalized_sidecar_value(value: Any) -> str:
     if value is None:
         return ""
     return str(value).strip()
+
+
+def _normalize_external_tool_arguments(
+    raw: Any,
+) -> dict[str, dict[str, Any]] | None:
+    if not isinstance(raw, dict):
+        return None
+    normalized: dict[str, dict[str, Any]] = {}
+    for key, value in raw.items():
+        tool_name = str(key or "").strip()
+        if not tool_name or not isinstance(value, dict):
+            continue
+        normalized[tool_name] = dict(value)
+    return normalized or None
+
+
+def _normalize_setup_steps(raw: Any) -> tuple[dict[str, Any], ...]:
+    if not isinstance(raw, list):
+        return ()
+    normalized: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        action_type = str(item.get("action_type", "")).strip().lower()
+        if not action_type:
+            continue
+        instruction = item.get("instruction", "")
+        metadata = item.get("metadata")
+        normalized.append(
+            {
+                "action_type": action_type,
+                "instruction": instruction,
+                "metadata": dict(metadata) if isinstance(metadata, dict) else {},
+            }
+        )
+    return tuple(normalized)
+
+
+def _normalize_sidecar_identifier_list(raw: Any, *, replace_spaces: bool = False) -> tuple[str, ...]:
+    if isinstance(raw, list):
+        values = raw
+    elif isinstance(raw, str):
+        values = raw.replace("|", ",").split(",")
+    else:
+        return ()
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        value = str(item).strip().lower()
+        if replace_spaces:
+            value = value.replace(" ", "_")
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        normalized.append(value)
+    return tuple(normalized)
+
+
+def _normalize_external_tool_follow_up_actions(
+    raw: Any,
+) -> dict[str, tuple[str, ...]] | None:
+    if not isinstance(raw, dict):
+        return None
+    normalized: dict[str, tuple[str, ...]] = {}
+    for key, value in raw.items():
+        tool_name = str(key or "").strip()
+        if not tool_name:
+            continue
+        actions: list[str] = []
+        if isinstance(value, list):
+            for item in value:
+                action = str(item or "").strip().lower()
+                if action:
+                    actions.append(action)
+        elif isinstance(value, str):
+            for item in value.split(","):
+                action = str(item or "").strip().lower()
+                if action:
+                    actions.append(action)
+        if actions:
+            normalized[tool_name] = tuple(actions)
+    return normalized or None
 
 
 def _governance_bonus(manifest: SkillManifest) -> int:
